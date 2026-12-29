@@ -1,7 +1,10 @@
 import json
-import fcntl
 import time
 import os
+if os.name == "nt":
+    import msvcrt
+else:
+    import fcntl
 from datetime import datetime
 from pathlib import Path
 import shutil
@@ -10,7 +13,7 @@ import sys
 import tempfile
 
 root = Path(__file__).resolve().parents[1]
-exe = Path(sys.argv[1]).resolve()
+exe = Path(sys.argv[1]).resolve().as_posix()
 package = "hajimu_log"
 
 
@@ -33,7 +36,7 @@ with tempfile.TemporaryDirectory(dir=root) as folder:
         return data
 
     assert event("app.jsonl")["fields"] == {"service":"注文","id":42}
-    out = run(r'''取り込む "hajimu_log" として L
+    out = run(r'''取り込む "./hajimu_log.hjp" として L
 変数 h = L["open"]("日本語.log", "警告")
 表示(L["enabled"](h,"info"))
 表示(L["debug"](h,"skip"))
@@ -54,7 +57,7 @@ with tempfile.TemporaryDirectory(dir=root) as folder:
     assert data["fields"] == {"a":2,"k":[True,"x"]}
     assert not (work/"日本語.log").exists()
 
-    init = '''取り込む "hajimu_log" として L
+    init = '''取り込む "./hajimu_log.hjp" として L
 変数 h = L["開く"]("r.log","trace")
 '''
     out = run(init + '''表示(L["set_rotation"](h,1,2))
@@ -94,8 +97,11 @@ with tempfile.TemporaryDirectory(dir=root) as folder:
     writers = []
     expected = []
     try:
-        with (work/"shared.log.lock").open("w") as barrier:
-            fcntl.flock(barrier, fcntl.LOCK_EX)
+        with (work/"shared.log.lock").open("w+b") as barrier:
+            if os.name == "nt":
+                msvcrt.locking(barrier.fileno(), msvcrt.LK_LOCK, 1)
+            else:
+                fcntl.flock(barrier, fcntl.LOCK_EX)
             for worker in range(6):
                 script = work / f"worker{worker}.jp"
                 lines = [init.replace("exact.log","shared.log"), 'L["set_rotation"](h,512,100)']
@@ -125,9 +131,12 @@ with tempfile.TemporaryDirectory(dir=root) as folder:
         assert 0 < path.stat().st_size <= 512
         actual.extend(json.loads(line)["message"] for line in path.read_text().splitlines())
     assert sorted(actual) == sorted(expected)
-    (work/"invalid.log.lock").symlink_to("shared.log")
-    assert run('取り込む "hajimu_log" として L\n表示(is_null(L["open"]("invalid.log","info")))') == ["真"]
-    out = run('''取り込む "hajimu_log" として L
+    if os.name=="nt":
+        (work/"invalid.log.lock").mkdir()
+    else:
+        (work/"invalid.log.lock").symlink_to("shared.log")
+    assert run('取り込む "./hajimu_log.hjp" として L\n表示(is_null(L["open"]("invalid.log","info")))') == ["真"]
+    out = run('''取り込む "./hajimu_log.hjp" として L
 変数 h = L["open"]("masked.log","debug")
 表示(L["set_context"](h,{"Token":"secret1","user":"abc"}))
 表示(L["マスク設定"](h,["token","Password","秘密"]))
@@ -148,7 +157,7 @@ with tempfile.TemporaryDirectory(dir=root) as folder:
     (work/"protected.log").write_text("old\n")
     (work/"protected.log.1").write_text("older\n")
     os.link(work/"protected.log.1",work/"other.log")
-    out = run('''取り込む "hajimu_log" として L
+    out = run('''取り込む "./hajimu_log.hjp" として L
 表示(is_null(L["open"]("other.log","info")))
 変数 h = L["open"]("protected.log","info")
 表示(L["set_rotation"](h,1,1))

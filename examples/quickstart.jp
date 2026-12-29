@@ -1,4 +1,4 @@
-取り込む "hajimu_log" として L
+取り込む "./hajimu_log.hjp" として L
 変数 logger = L["開く"]("app.jsonl", "info")
 if is_null(logger):
     throw L["エラー"]()

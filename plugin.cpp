@@ -1,5 +1,7 @@
 #include <fcntl.h>
+#ifndef _WIN32
 #include <sys/file.h>
+#endif
 #include "bridge.hpp"
 #include "output.hpp"
 #include <chrono>
@@ -24,7 +26,11 @@ string timestamp(){
     auto secondsPart=floor<seconds>(now);
     auto raw=system_clock::to_time_t(secondsPart);
     tm utc{};
+#ifdef _WIN32
+    check(gmtime_s(&utc,&raw)==0,"日時変換失敗");
+#else
     check(gmtime_r(&raw,&utc)!=nullptr,"日時変換失敗");
+#endif
     ostringstream out;
     out<<put_time(&utc,"%Y-%m-%dT%H:%M:%S")<<'.'<<setfill('0')<<setw(3)
        <<duration_cast<milliseconds>(now-secondsPart).count()<<'Z';
@@ -32,6 +38,58 @@ string timestamp(){
 }
 
 // Existing generations must be regular files, never links or directories.
+#ifdef _WIN32
+class NativeFile {
+public:
+    HANDLE handle;
+    DWORD error;
+    NativeFile(const string& path,DWORD access,DWORD mode,DWORD share=FILE_SHARE_READ|FILE_SHARE_WRITE){
+        auto native=fs::u8path(path);
+        handle=CreateFileW(native.c_str(),access,share,nullptr,mode,FILE_FLAG_OPEN_REPARSE_POINT,nullptr);
+        error=GetLastError();
+    }
+    NativeFile(const NativeFile&)=delete;
+    ~NativeFile(){if(handle!=INVALID_HANDLE_VALUE) CloseHandle(handle);}
+    void validate() const {
+        BY_HANDLE_FILE_INFORMATION info{};
+        check(handle!=INVALID_HANDLE_VALUE && GetFileType(handle)==FILE_TYPE_DISK &&
+              GetFileInformationByHandle(handle,&info) && info.nNumberOfLinks==1 &&
+              !(info.dwFileAttributes&(FILE_ATTRIBUTE_DIRECTORY|FILE_ATTRIBUTE_REPARSE_POINT)),
+              "専用の通常ファイルが必要です");
+    }
+};
+bool regular(const string& path){
+    NativeFile file(path,FILE_READ_ATTRIBUTES,OPEN_EXISTING);
+    if(file.handle==INVALID_HANDLE_VALUE && file.error==ERROR_FILE_NOT_FOUND) return false;
+    file.validate();
+    return true;
+}
+class FileLock {
+    NativeFile file;
+    OVERLAPPED range{};
+public:
+    explicit FileLock(const string& path):file(path+".lock",GENERIC_READ|GENERIC_WRITE,OPEN_ALWAYS){
+        file.validate();
+        check(LockFileEx(file.handle,LOCKFILE_EXCLUSIVE_LOCK,0,1,0,&range),"ログ排他失敗");
+    }
+    ~FileLock(){UnlockFileEx(file.handle,0,1,0,&range);}
+};
+static void appendNative(const string& path,const string& line){
+    NativeFile file(path,GENERIC_WRITE|FILE_READ_ATTRIBUTES,OPEN_ALWAYS,FILE_SHARE_READ);
+    file.validate();
+    LARGE_INTEGER zero{},start{};
+    check(SetFilePointerEx(file.handle,zero,&start,FILE_END),"末尾への移動失敗");
+    for(size_t pos=0;pos<line.size();){
+        DWORD count=0;
+        if(!WriteFile(file.handle,line.data()+pos,DWORD(min(line.size()-pos,size_t(1048576))),
+                      &count,nullptr) || !count){
+            if(SetFilePointerEx(file.handle,start,nullptr,FILE_BEGIN)) SetEndOfFile(file.handle);
+            throw runtime_error("ログ書き込み失敗");
+        }
+        pos+=count;
+    }
+}
+#else
 bool regular(const string& path){
     struct stat st{};
     if(lstat(path.c_str(),&st)==0){
@@ -68,6 +126,7 @@ public:
     FileLock(const FileLock&)=delete;
     ~FileLock(){::close(fd);}
 };
+#endif
 
 string foldKey(string s){
     for(auto& c:s) if(c>='A' && c<='Z') c+=32;
@@ -91,11 +150,11 @@ struct Logger {
     bool console() const {return path=="stdout" || path=="stderr";}
     string generation(int i) const {return i?path+"."+to_string(i):path;}
     bool rotateLocked() const {
-        if(!regular(path) || fs::file_size(path)==0) return false;
+        if(!regular(path) || fs::file_size(fs::u8path(path))==0) return false;
         for(int i=1;i<=keep;i++) regular(generation(i));
         for(int i=keep;i>0;i--){
             string src=generation(i-1);
-            if(regular(src)) fs::rename(src,generation(i));
+            if(regular(src)) fs::rename(fs::u8path(src),fs::u8path(generation(i)));
         }
         return true;
     }
@@ -107,7 +166,7 @@ struct Logger {
         }
         FileLock lock(path);
         if(regular(path) && limit){
-            auto size=fs::file_size(path);
+            auto size=fs::file_size(fs::u8path(path));
             if(size && size+line.size()>size_t(limit)){
                 // Do not discard the oldest generation if staging fails (e.g. disk full).
                 Output next(path);
@@ -118,6 +177,9 @@ struct Logger {
                 return;
             }
         }
+#ifdef _WIN32
+        appendNative(path,line);
+#else
         int fd=::open(path.c_str(),O_WRONLY|O_APPEND|O_CREAT|O_NOFOLLOW|O_NONBLOCK|O_CLOEXEC,0600);
         check(fd>=0,"ログを開けません");
         struct stat st{};
@@ -138,6 +200,7 @@ struct Logger {
                 (void)ftruncate(fd,st.st_size);
         }
         check(::close(fd)==0 && pos==line.size(),"ログ書き込み失敗");
+#endif
     }
 };
 Handles<Logger> logs;
@@ -150,13 +213,17 @@ Value create(int,Args a){
     l.threshold=level(str(a[1]));
     check(!l.path.empty(),"保存先が空です");
     if(!l.console()){
-        l.path=fs::absolute(l.path).string();
+        l.path=fs::absolute(fs::u8path(l.path)).u8string();
         FileLock fileLock(l.path);
         if(!regular(l.path)){
             Output out(l.path);
             out.finish(false);
         }
+#ifdef _WIN32
+        NativeFile(l.path,GENERIC_WRITE|FILE_READ_ATTRIBUTES,OPEN_EXISTING).validate();
+#else
         check(!access(l.path.c_str(),W_OK),"書き込みできません");
+#endif
     }
     return logs.add(std::move(l));
 }
