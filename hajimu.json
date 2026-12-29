@@ -1,0 +1,15 @@
+{
+  "schema_version": 2,
+  "name": "hajimu_log",
+  "version": "0.1.0",
+  "description": "構造化ログとファイル管理",
+  "author": "Reo Shiozawa",
+  "license": "MIT",
+  "language": "C++17",
+  "entry": "hajimu_log.hjp",
+  "platforms": [
+    "macos"
+  ],
+  "dependencies": {},
+  "build": "make"
+}

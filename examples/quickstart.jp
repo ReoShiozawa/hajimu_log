@@ -1,0 +1,9 @@
+取り込む "hajimu_log" として L
+変数 logger = L["開く"]("app.jsonl", "info")
+if is_null(logger):
+    throw L["エラー"]()
+end
+L["回転設定"](logger, 1048576, 3)
+L["共通項目"](logger, {"service": "注文"})
+表示(L["記録"](logger, "info", "受付", {"id": 42}))
+L["閉じる"](logger)
