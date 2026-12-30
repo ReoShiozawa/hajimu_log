@@ -3,6 +3,7 @@
 #include <sys/file.h>
 #endif
 #include "bridge.hpp"
+#include "history.hpp"
 #include "output.hpp"
 #include <chrono>
 #include <mutex>
@@ -128,27 +129,79 @@ public:
 };
 #endif
 
+// 名前の検査に加え、実際に開いた対象も単一リンクの通常ファイルに限定する。
+template<class Visit>
+bool scanFile(const string& path,size_t& remaining,Visit visit){
+    if(!regular(path)) return false;
+#ifdef _WIN32
+    NativeFile file(path,GENERIC_READ,OPEN_EXISTING,FILE_SHARE_READ);
+    file.validate();
+    LARGE_INTEGER size{};
+    check(GetFileSizeEx(file.handle,&size) && size.QuadPart>=0,"ログサイズ取得失敗");
+    auto readBlock=[&](uint64_t offset,char* buffer,size_t n){
+        LARGE_INTEGER pos{};
+        pos.QuadPart=LONGLONG(offset);
+        DWORD count=0;
+        check(SetFilePointerEx(file.handle,pos,nullptr,FILE_BEGIN) &&
+              ReadFile(file.handle,buffer,DWORD(n),&count,nullptr) && count==n,"ログ読み込み失敗");
+    };
+    return history::scan(size.QuadPart,remaining,readBlock,visit);
+#else
+    int fd=::open(path.c_str(),O_RDONLY|O_NOFOLLOW|O_NONBLOCK|O_CLOEXEC);
+    check(fd>=0,"ログを開けません");
+    struct Close { int fd; ~Close(){::close(fd);} } guard{fd};
+    struct stat st{};
+    check(!fstat(fd,&st) && S_ISREG(st.st_mode) && st.st_nlink==1 && st.st_size>=0,
+          "専用の通常ファイルが必要です");
+    auto readBlock=[&](uint64_t offset,char* buffer,size_t n){
+        for(size_t done=0;done<n;){
+            auto count=::pread(fd,buffer+done,n-done,off_t(offset+done));
+            if(count<0 && errno==EINTR) continue;
+            check(count>0,"ログ読み込み失敗");
+            done+=size_t(count);
+        }
+    };
+    return history::scan(st.st_size,remaining,readBlock,visit);
+#endif
+}
+
 string foldKey(string s){
     for(auto& c:s) if(c>='A' && c<='Z') c+=32;
     return s;
 }
-struct Logger {
+struct MaskPath {
+    bool hide=false;
+    map<string,MaskPath> children;
+};
+struct LogView {
     string path;
-    int threshold=2,limit=0,keep=3;
-    Json context=Json::object();
+    int keep=3;
     set<string> hidden;
-    void mask(Json& data) const {
+    MaskPath paths;
+    void mask(Json& data,const MaskPath* path) const {
+        if(hidden.empty() && (!path || path->children.empty())) return;
         if(data.is_array()){
-            for(auto& item:data) mask(item);
+            // 配列はパスを消費せず、全要素に同じ規則を適用する。
+            for(auto& item:data) mask(item,path);
         }else if(data.is_object()){
             for(auto& [key,value]:data.items()){
-                if(hidden.count(foldKey(key))) value="[REDACTED]";
-                else mask(value);
+                auto name=foldKey(key);
+                const MaskPath* child=nullptr;
+                if(path){
+                    auto it=path->children.find(name);
+                    if(it!=path->children.end()) child=&it->second;
+                }
+                if(hidden.count(name) || (child && child->hide)) value="[REDACTED]";
+                else mask(value,child);
             }
         }
     }
     bool console() const {return path=="stdout" || path=="stderr";}
     string generation(int i) const {return i?path+"."+to_string(i):path;}
+};
+struct Logger : LogView {
+    int threshold=2,limit=0;
+    Json context=Json::object();
     bool rotateLocked() const {
         if(!regular(path) || fs::file_size(fs::u8path(path))==0) return false;
         for(int i=1;i<=keep;i++) regular(generation(i));
@@ -165,6 +218,9 @@ struct Logger {
             return;
         }
         FileLock lock(path);
+        appendLocked(line);
+    }
+    void appendLocked(const string& line) const {
         if(regular(path) && limit){
             auto size=fs::file_size(fs::u8path(path));
             if(size && size+line.size()>size_t(limit)){
@@ -260,6 +316,240 @@ Json fields(const Value& v){
     check(v.type==VALUE_DICT,"項目は辞書で指定してください");
     return convert(v);
 }
+struct Selection {
+    int minimum=0;
+    Json filter=Json::object();
+    string from,until;
+    bool timed=false;
+};
+Selection selection(const Value& options){
+    check(options.type==VALUE_DICT,"検索条件には辞書が必要です");
+    Selection s;
+    s.timed=true;
+    auto& d=options.dict;
+    for(int i=0;i<d.length;i++){
+        string key=d.keys[i];
+        auto& v=d.values[i];
+        if(key=="min_level") s.minimum=level(str(v),false);
+        else if(key=="fields") s.filter=fields(v);
+        else if(key=="from" || key=="until"){
+            auto& bound=key=="from"?s.from:s.until;
+            bound=str(v);
+            history::checkTime(bound);
+        }else throw runtime_error("未対応の検索条件です");
+    }
+    check(s.from.empty() || s.until.empty() || s.from<s.until,"開始は終了より前にしてください");
+    return s;
+}
+
+LogView snapshot(const Value& handle){
+    lock_guard<mutex> lock(gate);
+    auto& logger=logs.get(handle);
+    check(!logger.console(),"ファイル専用です");
+    return logger;
+}
+// 時刻順とは限らないので、期間外の行でも世代の走査は打ち切らない。
+template<class Visit>
+void visitHistory(const Value& handle,const Selection& s,Visit accept){
+    // 共通項目は複製せず、走査中は別のログのハンドル操作を止めない。
+    auto l=snapshot(handle);
+    FileLock fileLock(l.path);
+    size_t remaining=history::maxScan;
+    auto visit=[&](const string& line){
+        size_t nodes=0;
+        auto row=history::parse(line,nodes);
+        int severity=level(row.at("level").get<string>(),false);
+        if(s.timed){
+            auto& stamp=row.at("timestamp").get_ref<const string&>();
+            history::checkTime(stamp);
+            if(stamp<s.from || (!s.until.empty() && stamp>=s.until)) return false;
+        }
+        if(severity<s.minimum) return false;
+        // 照合・集計の両方に現在のマスクを適用する。
+        auto& data=row.at("fields");
+        l.mask(data,&l.paths);
+        return history::matches(data,s.filter) && accept(row,severity,nodes);
+    };
+    for(int i=0;i<=l.keep;i++){
+        if(scanFile(l.generation(i),remaining,visit)) break;
+    }
+}
+Value readHistory(int n,Args a){
+    Selection s;
+    if(n==3) s=selection(a[1]);
+    if(n==4){
+        s.minimum=level(str(a[1]),false);
+        s.filter=fields(a[2]);
+    }
+    size_t count=integer(a[n-1],1,1000),available=history::maxNodes;
+    Json rows=Json::array();
+    visitHistory(a[0],s,[&](Json& row,int,size_t nodes){
+        check(nodes<=available,"検索結果の値が多すぎます");
+        available-=nodes;
+        rows.push_back(std::move(row));
+        return rows.size()==count;
+    });
+    reverse(rows.begin(),rows.end());
+    return toValue(rows);
+}
+struct LevelCounts {
+    size_t total=0;
+    vector<size_t> counts=vector<size_t>(levels.size()-1);
+    void add(int severity){++total;++counts[severity];}
+    void attach(Json& row) const {
+        row["total"]=total;
+        for(size_t i=0;i<counts.size();i++) row["levels"][levels[i]]=counts[i];
+    }
+};
+template<class Collector>
+Value aggregate(int,Args a){
+    auto s=selection(a[1]);
+    auto path=history::fieldPath(a[2]);
+    Collector collector;
+    LevelCounts counts;
+    visitHistory(a[0],s,[&](const Json& row,int severity,size_t){
+        counts.add(severity);
+        collector.add(history::pick(row.at("fields"),path));
+        return false;
+    });
+    auto summary=collector.finish();
+    counts.attach(summary);
+    return toValue(summary);
+}
+struct Bucket {
+    LevelCounts levels;
+    history::Statistics stats;
+};
+
+template<bool timed>
+Value groupedStats(int,Args a){
+    auto s=selection(a[1]);
+    auto metric=history::fieldPath(a[2]);
+    size_t prefix=0;
+    Json groupPath;
+    if(timed) prefix=history::timePrefix(str(a[3]));
+    else groupPath=history::fieldPath(a[3]);
+    map<Json,Bucket> buckets;
+    LevelCounts all;
+    size_t missing=0,nonScalar=0;
+    visitHistory(a[0],s,[&](const Json& row,int severity,size_t){
+        all.add(severity);
+        auto& data=row.at("fields");
+        Json key;
+        if(timed){
+            key=history::bucketStart(row.at("timestamp").get_ref<const string&>(),prefix);
+        }else{
+            auto group=history::pick(data,groupPath);
+            if(!group){++missing;return false;}
+            if(group->is_structured()){++nonScalar;return false;}
+            key=*group;
+        }
+        auto& bucket=buckets[key];
+        if(buckets.size()>1024) throw runtime_error("集計区分は1024種類までです");
+        bucket.levels.add(severity);
+        bucket.stats.add(history::pick(data,metric));
+        return false;
+    });
+    Json summary=Json::object(),rows=Json::array();
+    all.attach(summary);
+    for(auto& [key,bucket]:buckets){
+        auto item=bucket.stats.finish();
+        bucket.levels.attach(item);
+        item[timed?"start":"value"]=key;
+        rows.push_back(std::move(item));
+    }
+    if(!timed){
+        summary["missing_group"]=missing;
+        summary["non_scalar_group"]=nonScalar;
+    }
+    summary[timed?"buckets":"groups"]=std::move(rows);
+    return toValue(summary);
+}
+
+template<bool quantiles>
+Value distribution(int,Args a){
+    auto s=selection(a[1]);
+    auto path=history::fieldPath(a[2]);
+    int n=len(a[3]);
+    check(n>0 && n<=256,"集計点は1～256件必要です");
+    vector<double> points;
+    for(int i=0;i<n;i++){
+        double x=num(at(a[3],i));
+        if(quantiles) check(x>=0 && x<=100,"百分位は0～100で指定してください");
+        else check(points.empty() || x>points.back(),"境界値は重複のない昇順で指定してください");
+        points.push_back(x);
+    }
+    LevelCounts all;
+    vector<double> samples;
+    vector<size_t> bins(points.size()+1);
+    size_t missing=0,nonNumeric=0;
+    visitHistory(a[0],s,[&](const Json& row,int severity,size_t){
+        all.add(severity);
+        auto value=history::pick(row.at("fields"),path);
+        if(!value) ++missing;
+        else if(!value->is_number()) ++nonNumeric;
+        else{
+            double x=value->get<double>();
+            if(quantiles) samples.push_back(x);
+            else ++bins[lower_bound(points.begin(),points.end(),x)-points.begin()];
+        }
+        return false;
+    });
+    Json out={{"count",all.total-missing-nonNumeric},{"missing",missing},{"non_numeric",nonNumeric}};
+    all.attach(out);
+    if(quantiles){
+        sort(samples.begin(),samples.end());
+        out["percentiles"]=points;
+        auto& values=out["values"];
+        for(double p:points) values.push_back(samples.empty()?Json(nullptr):Json(history::percentile(samples,p)));
+    }else{
+        out["bounds"]=points;
+        out["bins"]=bins;
+    }
+    return toValue(out);
+}
+
+Value inspectGenerations(int,Args a){
+    auto l=snapshot(a[0]);
+    Json files=Json::array();
+    size_t remaining=history::maxScan;
+    {
+        FileLock fileLock(l.path);
+        for(int i=0;i<=l.keep;i++){
+            auto path=l.generation(i);
+            if(!regular(path)) continue;
+            LevelCounts counts;
+            string earliest,latest;
+            try{
+                scanFile(path,remaining,[&](const string& line){
+                    size_t nodes=0;
+                    auto row=history::parse(line,nodes);
+                    auto& stamp=row.at("timestamp").get_ref<const string&>();
+                    history::checkTime(stamp);
+                    if(earliest.empty() || stamp<earliest) earliest=stamp;
+                    if(stamp>latest) latest=stamp;
+                    counts.add(level(row.at("level").get<string>(),false));
+                    return false;
+                });
+            }catch(const runtime_error& e){
+                throw runtime_error("世代"+to_string(i)+": "+e.what());
+            }
+            Json file={{"generation",i},{"bytes",fs::file_size(fs::u8path(path))},
+                       {"earliest",counts.total?Json(earliest):Json(nullptr)},
+                       {"latest",counts.total?Json(latest):Json(nullptr)}};
+            counts.attach(file);
+            files.push_back(std::move(file));
+        }
+    }
+    return toValue(files);
+}
+Value withContext(int,Args a){
+    lock_guard<mutex> lock(gate);
+    // 呼び出し時の設定を複製し、親の変更や終了から独立させる。
+    Logger child=logs.get(a[0]);
+    child.context.update(fields(a[1]));
+    return logs.add(std::move(child));
+}
 Value context(int,Args a){
     lock_guard<mutex> lock(gate);
     logs.get(a[0]).context=fields(a[1]);
@@ -279,17 +569,77 @@ Value redaction(int,Args a){
     l.hidden.swap(keys);
     return hajimu_bool(true);
 }
+Value redactionPaths(int,Args a){
+    lock_guard<mutex> lock(gate);
+    auto& l=logs.get(a[0]);
+    MaskPath paths;
+    int count=len(a[1]);
+    check(count<=1024,"マスクパスは1024件までです");
+    for(int i=0;i<count;i++){
+        auto& path=at(a[1],i);
+        int depth=len(path);
+        check(depth>=1 && depth<=64,"マスクパスは1～64段です");
+        auto node=&paths;
+        for(int j=0;j<depth;j++){
+            auto name=str(at(path,j));
+            check(!name.empty(),"空のマスク項目は使えません");
+            node=&node->children[foldKey(name)];
+        }
+        node->hide=true;
+    }
+    // 全件が有効なときだけ交換する。
+    l.paths=std::move(paths);
+    return hajimu_bool(true);
+}
+Json makeEvent(const Logger& l,int severity,const Value& message,const Value* extra){
+    Json data=l.context;
+    if(extra) data.update(fields(*extra));
+    l.mask(data,&l.paths);
+    return {{"timestamp",timestamp()},{"level",levels[severity]},
+            {"message",str(message)},{"fields",std::move(data)}};
+}
+Value writeBatch(int,Args a){
+    lock_guard<mutex> lock(gate);
+    auto& l=logs.get(a[0]);
+    check(!l.console(),"一括記録はファイル専用です");
+    int count=len(a[1]);
+    check(count>=1 && count<=1000,"一括記録は1～1000件必要です");
+    vector<string> lines;
+    size_t remaining=history::maxScan;
+    // 入力不正なら1行も追記しない。書き込み中の障害時は記録済みの行が残る。
+    for(int i=0;i<count;i++){
+        try{
+            auto& entry=at(a[1],i);
+            check(len(entry)==3,"レベル・本文・項目が必要です");
+            int severity=level(str(at(entry,0)),false);
+            if(severity<l.threshold){
+                (void)str(at(entry,1));
+                (void)fields(at(entry,2));
+                continue;
+            }
+            auto event=makeEvent(l,severity,at(entry,1),&at(entry,2));
+            size_t nodes=history::maxNodes;
+            history::checkNodes(event,nodes);
+            auto line=event.dump()+"\n";
+            check(line.size()-1<=history::maxLine && line.size()<=remaining,"一括記録のサイズ上限です");
+            remaining-=line.size();
+            lines.push_back(std::move(line));
+        }catch(const runtime_error& e){
+            throw runtime_error("記録"+to_string(i+1)+": "+e.what());
+        }
+    }
+    if(!lines.empty()){
+        FileLock fileLock(l.path);
+        for(auto& line:lines) l.appendLocked(line);
+    }
+    return hajimu_number(lines.size());
+}
 template<int fixed=-1> Value record(int,Args a){
     lock_guard<mutex> lock(gate);
     auto& l=logs.get(a[0]);
     int severity=fixed<0?level(str(a[1]),false):fixed;
     if(severity<l.threshold) return hajimu_bool(false);
-    Json data=l.context;
-    if(fixed<0) data.update(fields(a[3]));
-    if(!l.hidden.empty()) l.mask(data);
-    Json event={{"timestamp",timestamp()},{"level",levels[severity]},
-                {"message",str(a[fixed<0?2:1])},{"fields",std::move(data)}};
-    l.append(event.dump()+"\n");
+    l.append(makeEvent(l,severity,a[fixed<0?2:1],fixed<0?&a[3]:nullptr).dump()+"\n");
     return hajimu_bool(true);
 }
 }
@@ -299,6 +649,13 @@ PLUGIN("hajimu_log",
     API("レベル設定","set_level",threshold,2), API("有効","enabled",enabled,2),
     API("共通項目","set_context",context,2), API("記録","write",record<>,4),
     API("マスク設定","set_redaction",redaction,2),
+    API("パスマスク設定","set_redaction_paths",redactionPaths,2),
+    API("末尾","tail",readHistory,2), API("検索","query",readHistory,4),
+    API("期間検索","query_range",readHistory,3), API("数値統計","stats",aggregate<history::Statistics>,3),
+    API("項目別件数","count_by",aggregate<history::Groups>,3), API("子ロガー","with_context",withContext,2),
+    API("時系列統計","time_series",groupedStats<true>,4), API("項目別統計","group_stats",groupedStats<false>,4),
+    API("百分位数","percentiles",distribution<true>,4), API("度数分布","histogram",distribution<false>,4),
+    API("世代点検","inspect_generations",inspectGenerations,1), API("一括記録","write_batch",writeBatch,2),
     API("追跡","trace",record<0>,2), API("デバッグ","debug",record<1>,2),
     API("情報","info",record<2>,2), API("警告","warn",record<3>,2),
     API("障害","error",record<4>,2), API("致命","fatal",record<5>,2))

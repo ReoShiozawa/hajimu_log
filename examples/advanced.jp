@@ -1,0 +1,43 @@
+取り込む "./hajimu_log.hjp" として L
+
+変数 parent = L["開く"]("advanced.jsonl","info")
+if is_null(parent):
+    throw L["エラー"]()
+end
+if is_null(L["マスク設定"](parent,["利用者ID"])):
+    throw L["エラー"]()
+end
+変数 request = L["子ロガー"](parent,{"処理":"在庫照会","利用者ID":"見本"})
+if is_null(request):
+    throw L["エラー"]()
+end
+if is_null(L["記録"](request,"warn","再試行",{"応答":{"状態":503,"時間":240}})):
+    throw L["エラー"]()
+end
+変数 first = L["末尾"](request,1)
+if is_null(first):
+    throw L["エラー"]()
+end
+if is_null(L["記録"](request,"info","完了",{"応答":{"状態":200,"時間":60}})):
+    throw L["エラー"]()
+end
+L["閉じる"](request)
+
+変数 scope = {"from":first[0]["timestamp"],"fields":{"処理":"在庫照会"}}
+変数 rows = L["期間検索"](parent,scope,10)
+if is_null(rows):
+    throw L["エラー"]()
+end
+変数 elapsed = L["数値統計"](parent,scope,["応答","時間"])
+if is_null(elapsed):
+    throw L["エラー"]()
+end
+変数 status = L["項目別件数"](parent,scope,["応答","状態"])
+if is_null(status):
+    throw L["エラー"]()
+end
+表示(rows[0]["fields"]["利用者ID"])
+表示(elapsed["levels"]["warn"])
+表示(elapsed["mean"])
+表示(長さ(status["groups"]))
+L["閉じる"](parent)

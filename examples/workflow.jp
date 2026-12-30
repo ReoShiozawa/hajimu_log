@@ -1,0 +1,45 @@
+取り込む "./hajimu_log.hjp" として L
+
+変数 h = L["開く"]("workflow.jsonl","info")
+if is_null(h):
+    throw L["エラー"]()
+end
+if is_null(L["共通項目"](h,{"処理":"配送試験"})):
+    throw L["エラー"]()
+end
+変数 a = ["info","完了",{"経路":"東","所要時間":30}]
+変数 b = ["info","完了",{"経路":"西","所要時間":50}]
+変数 c = ["warn","遅延",{"経路":"東","所要時間":90}]
+変数 written = L["一括記録"](h,[a,b,c])
+if is_null(written):
+    throw L["エラー"]()
+end
+変数 scope = {"fields":{"処理":"配送試験"}}
+変数 metric = ["所要時間"]
+変数 hourly = L["時系列統計"](h,scope,metric,"時")
+if is_null(hourly):
+    throw L["エラー"]()
+end
+変数 routes = L["項目別統計"](h,scope,metric,["経路"])
+if is_null(routes):
+    throw L["エラー"]()
+end
+変数 latency = L["百分位数"](h,scope,metric,[50,95])
+if is_null(latency):
+    throw L["エラー"]()
+end
+変数 dist = L["度数分布"](h,scope,metric,[50,80])
+if is_null(dist):
+    throw L["エラー"]()
+end
+変数 files = L["世代点検"](h)
+if is_null(files):
+    throw L["エラー"]()
+end
+表示(written)
+表示(hourly["levels"]["warn"])
+表示(長さ(routes["groups"]))
+表示(latency["values"][1])
+表示(dist["bins"][2])
+表示(files[0]["total"])
+L["閉じる"](h)
