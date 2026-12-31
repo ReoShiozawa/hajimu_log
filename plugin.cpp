@@ -634,6 +634,26 @@ Value writeBatch(int,Args a){
     }
     return hajimu_number(lines.size());
 }
+// 長い文書や認証情報が入る自由本文・共通項目を使わないジョブ監査。
+Value recordJob(int,Args a){
+    lock_guard<mutex> lock(gate);
+    auto& l=logs.get(a[0]);
+    auto kind=str(a[1]),status=str(a[2]),jobId=str(a[3]),fingerprint=str(a[4]),diagnostic=str(a[6]);
+    static const set<string> kinds={"import","export","solve","render","save","load","revision","validate","backup"};
+    static const map<string,int> severity={{"queued",2},{"running",2},{"success",2},{"failed",4},{"cancelled",3},{"rejected",3}};
+    static const set<string> diagnostics={"none","input","validation","io","timeout","resource","unsupported","internal","conflict"};
+    check(kinds.count(kind)&&severity.count(status)&&diagnostics.count(diagnostic),"監査種別・状態・診断コードが不正です");
+    auto hex=[](const string& v,size_t n){return v.size()==n&&all_of(v.begin(),v.end(),[](char c){return (c>='0'&&c<='9')||(c>='a'&&c<='f');});};
+    check(hex(jobId,32),"job_idは小文字16進32文字です");
+    check(fingerprint.empty()||hex(fingerprint,64),"fingerprintは空または小文字16進64文字です");
+    double elapsed=num(a[5]);check(elapsed>=0&&elapsed<=8640000000.0,"経過時間が範囲外");
+    int rank=severity.at(status);
+    if(rank<l.threshold)return hajimu_bool(false);
+    Json data={{"job_id",jobId},{"kind",kind},{"status",status},{"fingerprint",fingerprint},{"elapsed_ms",elapsed},{"diagnostic",diagnostic}};
+    l.mask(data,&l.paths);
+    Json event={{"timestamp",timestamp()},{"level",levels[rank]},{"message","job_audit"},{"fields",std::move(data)}};
+    l.append(event.dump()+"\n");return hajimu_bool(true);
+}
 template<int fixed=-1> Value record(int,Args a){
     lock_guard<mutex> lock(gate);
     auto& l=logs.get(a[0]);
@@ -645,6 +665,7 @@ template<int fixed=-1> Value record(int,Args a){
 }
 PLUGIN("hajimu_log",
     API("開く","open",create,2), API("閉じる","close",dispose,1),
+    API("ジョブ監査","audit_job",recordJob,7),
     API("回転設定","set_rotation",rotation,3), API("回転","rotate",rotateNow,1),
     API("レベル設定","set_level",threshold,2), API("有効","enabled",enabled,2),
     API("共通項目","set_context",context,2), API("記録","write",record<>,4),

@@ -12,3 +12,4 @@ $(TARGET): plugin.cpp $(wildcard *.hpp *.h) Makefile
 	$(CXX) $(CPPFLAGS) $(CXXFLAGS) -I. -fPIC -shared plugin.cpp $(LDFLAGS) $(LDLIBS) -o $@
 test: all
 	python3 -X utf8 tests/regression.py "$(HAJIMU)"
+	python3 -X utf8 tests/job_audit.py "$(HAJIMU)"
