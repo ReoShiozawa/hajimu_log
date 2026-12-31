@@ -256,3 +256,20 @@ mingw-w64-ucrt-x86_64-python を使い、`make test HAJIMU=C:/path/to/hajimu.exe
 `make test` では、6プロセスで自動・手動回転を併用し、240件の識別子と世代別サイズを検査します。
 
 `../../../jp/nihongo examples/quickstart.jp` はカレントの app.jsonl に追記します。
+
+### 監査記録に自由本文を入れない
+
+`ジョブ監査 / audit_job(logger, kind, status, job_id, fingerprint, elapsed_ms, diagnostic)`
+は、一般の記録と違って自由本文・ロガーの共通項目を含めません。記録する
+キーを固定し、メッセージは常に `job_audit` とします。
+
+- kind: import/export/solve/render/save/load/revision/validate/backup
+- status: queued/running/success/failed/cancelled/rejected（failedはerror、cancelled/rejectedはwarn、他はinfo）
+- job_id: 小文字16進32文字の**ジョブ専用ID**。認証トークンではない独立値を使う。
+- fingerprint: 空または小文字16進64文字の**設計データSHA-256**。認証情報のハッシュを使わない。
+- elapsed_ms: 非負かつ8640000000以下の経過ミリ秒。時刻とは別。
+- diagnostic: none/input/validation/io/timeout/resource/unsupported/internal/conflict
+
+既存の項目マスク・レベル・ファイルローテーションを使い、通常の記録APIは変更しません。
+IDや指紋の値が本当に設計データ由来かまでは判別できないので、資格情報を渡さないでください。
+stdoutを製品のJSON等の結果に使う場合は、loggerを専用ファイルまたはstderrで開いてください。
