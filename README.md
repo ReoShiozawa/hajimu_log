@@ -273,3 +273,16 @@ mingw-w64-ucrt-x86_64-python を使い、`make test HAJIMU=C:/path/to/hajimu.exe
 既存の項目マスク・レベル・ファイルローテーションを使い、通常の記録APIは変更しません。
 IDや指紋の値が本当に設計データ由来かまでは判別できないので、資格情報を渡さないでください。
 stdoutを製品のJSON等の結果に使う場合は、loggerを専用ファイルまたはstderrで開いてください。
+
+### 操作をまたいだ相関監査（開発版）
+
+`操作監査 / audit_operation(h, trace_id, span_id, parent_span_id, generation, kind, status, elapsed_ms, diagnostic)`
+は、コンパイル・worker・確定・復旧などを一つの操作として追跡する固定構造の記録です。
+IDは小文字16進32文字の独立した相関用ID（空の親IDはルート）、世代は0〜2147483647。
+kindは compile/worker/commit/recover/render/import/export/validate、状態は既存ジョブ監査と同じ、
+診断は既存コードに stale_generation を追加。所要時間は呼出側の単調時計による経過msです。
+
+`操作追跡 / query_operation(h, trace_id, limit)` は1〜1000件を新しい記録から取得し、
+保存順に並べて返します。固定構造を満たさない行、他trace、一般ログを除外し、
+現在のマスクを適用します。自由本文・共通項目・認証トークンは含めません。
+このログは原因調査の補助であり、操作の承認、改竄防止、実際の処理完了を証明するものではありません。

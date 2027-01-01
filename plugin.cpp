@@ -654,6 +654,54 @@ Value recordJob(int,Args a){
     Json event={{"timestamp",timestamp()},{"level",levels[rank]},{"message","job_audit"},{"fields",std::move(data)}};
     l.append(event.dump()+"\n");return hajimu_bool(true);
 }
+
+// 調査用の相関IDのみ。ファイル名、命令、例外本文、認証情報の自由欄は設けない。
+bool auditHex(const string& s,size_t n){
+    return s.size()==n&&all_of(s.begin(),s.end(),[](char c){return (c>='0'&&c<='9')||(c>='a'&&c<='f');});
+}
+const set<string> operationKinds={"compile","worker","commit","recover","render","import","export","validate"};
+const map<string,int> operationSeverity={{"queued",2},{"running",2},{"success",2},{"failed",4},{"cancelled",3},{"rejected",3}};
+const set<string> operationDiagnostics={"none","input","validation","io","timeout","resource","unsupported","internal","conflict","stale_generation"};
+bool validOperation(const Json& d){
+    if(!d.is_object()||d.size()!=8) return false;
+    for(auto key:{"trace_id","span_id","parent_span_id","kind","status","diagnostic"})
+        if(!d.contains(key)||!d[key].is_string())return false;
+    if(!d.contains("generation")||!d["generation"].is_number_integer()||
+       !d.contains("elapsed_ms")||!d["elapsed_ms"].is_number())return false;
+    const auto trace=d["trace_id"].get<string>(),span=d["span_id"].get<string>(),parent=d["parent_span_id"].get<string>();
+    if(!auditHex(trace,32)||!auditHex(span,32)||(!parent.empty()&&(!auditHex(parent,32)||parent==span)))return false;
+    double generation=d["generation"].get<double>(),elapsed=d["elapsed_ms"].get<double>();
+    return generation>=0&&generation<=2147483647&&isfinite(elapsed)&&elapsed>=0&&elapsed<=8640000000.0&&
+        operationKinds.count(d["kind"].get<string>())&&operationSeverity.count(d["status"].get<string>())&&
+        operationDiagnostics.count(d["diagnostic"].get<string>());
+}
+Value recordOperation(int,Args a){
+    lock_guard<mutex> lock(gate);
+    auto& l=logs.get(a[0]);
+    Json d={{"trace_id",str(a[1])},{"span_id",str(a[2])},{"parent_span_id",str(a[3])},
+            {"generation",integer(a[4])},{"kind",str(a[5])},{"status",str(a[6])},
+            {"elapsed_ms",num(a[7])},{"diagnostic",str(a[8])}};
+    check(validOperation(d),"操作監査の固定項目が不正です");
+    int rank=operationSeverity.at(d["status"].get<string>());
+    if(rank<l.threshold)return hajimu_bool(false);
+    l.mask(d,&l.paths);
+    Json event={{"timestamp",timestamp()},{"level",levels[rank]},{"message","operation_audit"},{"fields",std::move(d)}};
+    l.append(event.dump()+"\n");return hajimu_bool(true);
+}
+Value queryOperation(int,Args a){
+    string trace=str(a[1]);check(auditHex(trace,32),"trace_idは小文字16進32文字です");
+    size_t count=integer(a[2],1,1000);
+    Selection s;s.timed=true;s.filter={{"trace_id",trace}};
+    Json list=Json::array();
+    visitHistory(a[0],s,[&](Json& row,int severity,size_t){
+        if(row.at("message")!="operation_audit"||!validOperation(row.at("fields")))return false;
+        if(severity!=operationSeverity.at(row["fields"]["status"].get<string>()))return false;
+        // 一般ログや自由本文を返さない。マスク済で構造不適合の行も返さない。
+        list.push_back({{"timestamp",row.at("timestamp")},{"level",row.at("level")},{"fields",row.at("fields")}});
+        return list.size()==count;
+    });
+    reverse(list.begin(),list.end());return toValue(list);
+}
 template<int fixed=-1> Value record(int,Args a){
     lock_guard<mutex> lock(gate);
     auto& l=logs.get(a[0]);
@@ -666,6 +714,8 @@ template<int fixed=-1> Value record(int,Args a){
 PLUGIN("hajimu_log",
     API("開く","open",create,2), API("閉じる","close",dispose,1),
     API("ジョブ監査","audit_job",recordJob,7),
+    API("操作監査","audit_operation",recordOperation,9),
+    API("操作追跡","query_operation",queryOperation,3),
     API("回転設定","set_rotation",rotation,3), API("回転","rotate",rotateNow,1),
     API("レベル設定","set_level",threshold,2), API("有効","enabled",enabled,2),
     API("共通項目","set_context",context,2), API("記録","write",record<>,4),
